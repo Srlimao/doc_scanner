@@ -1,5 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
-import { Camera, SwitchCamera, Upload, ShieldAlert, Maximize2, Minimize2, ZoomIn, Focus } from 'lucide-react';
+import { Camera, SwitchCamera, Upload, ShieldAlert, Maximize2, Minimize2, ZoomIn } from 'lucide-react';
 import { DocSide } from '../types';
 
 interface CameraScannerProps {
@@ -46,14 +46,27 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     loadDevices();
   }, [cameraActive]);
 
-  // Start camera with exact device ID or facing mode constraints
+  // Safely stop tracks
+  const stopCamera = () => {
+    if (stream) {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch (e) {}
+      });
+      setStream(null);
+    }
+    setCameraActive(false);
+  };
+
+  // Start camera with graceful hardware release retry & fallbacks
   const startCamera = async () => {
     stopCamera();
     setCameraError(null);
 
     if (!window.isSecureContext && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
       setIsHttpInsecure(true);
-      setCameraError('Mobile browsers block live camera on HTTP. Open HTTPS URL or tap "Take Photo with Phone Camera" below.');
+      setCameraError('Mobile browsers block live camera on HTTP. Open HTTPS URL or tap "Phone Camera App" below.');
       return;
     }
 
@@ -62,35 +75,35 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       return;
     }
 
-    const videoConstraints: MediaTrackConstraints = selectedDeviceId
-      ? { deviceId: { exact: selectedDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-      : { facingMode: { ideal: facingMode }, width: { ideal: 1920 }, height: { ideal: 1080 } };
-
+    // Comprehensive fallback array
     const constraintOptions: MediaStreamConstraints[] = [
-      { video: videoConstraints, audio: false },
-      { video: selectedDeviceId ? { deviceId: selectedDeviceId } : { facingMode }, audio: false },
+      ...(selectedDeviceId ? [{ video: { deviceId: { exact: selectedDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false }] : []),
+      { video: { facingMode: { ideal: facingMode }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
+      { video: { facingMode: { ideal: facingMode } }, audio: false },
       { video: true, audio: false }
     ];
 
     let mediaStream: MediaStream | null = null;
     let lastError: any = null;
 
-    for (const constraints of constraintOptions) {
-      try {
-        mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
-        if (mediaStream) break;
-      } catch (err) {
-        lastError = err;
+    // Retry loop (short 250ms pause if mobile OS camera pipeline is still releasing previous track)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        await new Promise((res) => setTimeout(res, 250));
       }
+
+      for (const constraints of constraintOptions) {
+        try {
+          mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+          if (mediaStream) break;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      if (mediaStream) break;
     }
 
     if (mediaStream) {
-      if (videoRef.current) {
-        videoRef.current.srcObject = mediaStream;
-        try {
-          await videoRef.current.play();
-        } catch (e) {}
-      }
       setStream(mediaStream);
       setCameraActive(true);
 
@@ -106,7 +119,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           setZoomRange(null);
         }
 
-        // Apply continuous focus if available
         if (caps.focusMode && caps.focusMode.includes('continuous')) {
           try {
             await (track as any).applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
@@ -117,26 +129,27 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       setCameraError(
         lastError?.name === 'NotAllowedError'
           ? 'Camera permission denied in browser settings.'
-          : 'Unable to start camera stream. Use the Phone Camera button below.'
+          : 'Camera busy or restarting. Tap "Retry Camera" or use "Phone Camera App" below.'
       );
       setCameraActive(false);
     }
   };
 
-  const stopCamera = () => {
-    if (stream) {
-      stream.getTracks().forEach((t) => t.stop());
-      setStream(null);
+  // Bind video element whenever stream or video DOM ref updates
+  useEffect(() => {
+    if (videoRef.current && stream) {
+      videoRef.current.srcObject = stream;
+      videoRef.current.play().catch(() => {});
     }
-    setCameraActive(false);
-  };
+  }, [stream, cameraActive]);
 
   useEffect(() => {
     startCamera();
-    return () => stopCamera();
-  }, [facingMode, selectedDeviceId]);
+    return () => {
+      stopCamera();
+    };
+  }, [facingMode, selectedDeviceId, sideToScan]);
 
-  // Apply zoom changes
   const handleZoomChange = (newZoom: number) => {
     setCurrentZoom(newZoom);
     if (stream) {
@@ -147,7 +160,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     }
   };
 
-  // Cycle through available camera hardware
   const handleCycleCamera = () => {
     if (devices.length > 1) {
       const currIdx = devices.findIndex((d) => d.deviceId === selectedDeviceId);
@@ -158,7 +170,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     }
   };
 
-  // Snap photo frame
   const handleShutter = () => {
     if (!videoRef.current) return;
     const video = videoRef.current;
@@ -223,7 +234,10 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         {!cameraActive && (
           <div style={{ padding: '2rem', color: 'var(--text-muted)', maxWidth: '500px' }}>
             <ShieldAlert size={48} style={{ color: '#f59e0b', marginBottom: '1rem' }} />
-            <p style={{ fontSize: '0.95rem', color: '#f8fafc' }}>{cameraError || 'Initializing camera...'}</p>
+            <p style={{ fontSize: '0.95rem', color: '#f8fafc', marginBottom: '1rem' }}>{cameraError || 'Initializing camera...'}</p>
+            <button onClick={startCamera} className="btn btn-secondary">
+              Retry Camera Stream
+            </button>
           </div>
         )}
 
@@ -234,21 +248,19 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           </div>
         )}
 
-        {/* Viewport Control Badges Overlay */}
+        {/* Viewport Controls */}
         {cameraActive && (
           <div style={{ position: 'absolute', top: '1rem', right: '1rem', display: 'flex', gap: '0.5rem' }}>
-            {/* Toggle Full Frame (Contain) vs Fill Screen (Cover) */}
             <button
               onClick={() => setObjectFitMode((prev) => (prev === 'contain' ? 'cover' : 'contain'))}
               className="btn btn-secondary"
               style={{ borderRadius: '20px', padding: '0.4rem 0.8rem', fontSize: '0.75rem', backdropFilter: 'blur(8px)', background: 'rgba(15,23,42,0.8)' }}
-              title="Toggle Full Frame vs Crop Fill"
+              title="Toggle Full Sensor vs Crop Fill"
             >
               {objectFitMode === 'contain' ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
               <span>{objectFitMode === 'contain' ? 'Full Sensor' : 'Screen Fill'}</span>
             </button>
 
-            {/* Switch Lens Button */}
             <button
               onClick={handleCycleCamera}
               className="btn btn-secondary"
@@ -264,7 +276,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       {/* Camera Selection Dropdown & Zoom Slider Bar */}
       {cameraActive && (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem', marginTop: '0.8rem', padding: '0.6rem 1rem', background: 'rgba(255,255,255,0.03)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)', flexWrap: 'wrap' }}>
-          {/* Hardware Lens Selector */}
           {devices.length > 1 && (
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem' }}>
               <span style={{ color: 'var(--text-muted)' }}>Camera Lens:</span>
@@ -282,7 +293,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             </div>
           )}
 
-          {/* Zoom Slider */}
           {zoomRange && (
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem' }}>
               <ZoomIn size={14} style={{ color: 'var(--accent-emerald)' }} />
