@@ -1,5 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
-import { Crop, RotateCcw, Check, ZoomIn } from 'lucide-react';
+import { RotateCcw, Check, Maximize } from 'lucide-react';
 import { QuadPoints, Point } from '../types';
 import { getDefaultCorners, calculateTargetSize, perspectiveWarp } from '../utils/imageProcessing';
 
@@ -57,13 +57,13 @@ export const CornerCropModal: React.FC<CornerCropModalProps> = ({
 
   // Convert container mouse/touch position to natural image coordinates
   const updateCornerPos = (clientX: number, clientY: number) => {
-    if (!activeCorner || !imageRef.current || !containerRef.current) return;
+    if (!activeCorner || !imageRef.current) return;
     const rect = imageRef.current.getBoundingClientRect();
     const scaleX = imgDimensions.width / rect.width;
     const scaleY = imgDimensions.height / rect.height;
 
-    let x = Math.max(0, Math.min(imgDimensions.width, (clientX - rect.left) * scaleX));
-    let y = Math.max(0, Math.min(imgDimensions.height, (clientY - rect.top) * scaleY));
+    const x = Math.max(0, Math.min(imgDimensions.width, (clientX - rect.left) * scaleX));
+    const y = Math.max(0, Math.min(imgDimensions.height, (clientY - rect.top) * scaleY));
 
     setCorners((prev) => ({
       ...prev,
@@ -86,7 +86,7 @@ export const CornerCropModal: React.FC<CornerCropModalProps> = ({
     if (activeCorner) {
       window.addEventListener('mousemove', handleMouseMove);
       window.addEventListener('mouseup', handleMouseUp);
-      window.addEventListener('touchmove', handleTouchMove);
+      window.addEventListener('touchmove', handleTouchMove, { passive: false });
       window.addEventListener('touchend', handleMouseUp);
     }
     return () => {
@@ -95,7 +95,7 @@ export const CornerCropModal: React.FC<CornerCropModalProps> = ({
       window.removeEventListener('touchmove', handleTouchMove);
       window.removeEventListener('touchend', handleMouseUp);
     };
-  }, [activeCorner]);
+  }, [activeCorner, imgDimensions]);
 
   // Apply Crop & Warp
   const handleApplyCrop = () => {
@@ -106,16 +106,26 @@ export const CornerCropModal: React.FC<CornerCropModalProps> = ({
     onCropComplete(croppedDataUrl, corners);
   };
 
-  // Get percentage coordinates for SVG overlay rendering
+  // Convert points to 0..1000 scale for SVG viewBox
+  const getSvgCoord = (pt: Point) => ({
+    x: imgDimensions.width ? (pt.x / imgDimensions.width) * 1000 : 0,
+    y: imgDimensions.height ? (pt.y / imgDimensions.height) * 1000 : 0
+  });
+
   const getPct = (pt: Point) => ({
     x: imgDimensions.width ? (pt.x / imgDimensions.width) * 100 : 0,
     y: imgDimensions.height ? (pt.y / imgDimensions.height) * 100 : 0
   });
 
-  const tl = getPct(corners.topLeft);
-  const tr = getPct(corners.topRight);
-  const br = getPct(corners.bottomRight);
-  const bl = getPct(corners.bottomLeft);
+  const tlSvg = getSvgCoord(corners.topLeft);
+  const trSvg = getSvgCoord(corners.topRight);
+  const brSvg = getSvgCoord(corners.bottomRight);
+  const blSvg = getSvgCoord(corners.bottomLeft);
+
+  const tlPct = getPct(corners.topLeft);
+  const trPct = getPct(corners.topRight);
+  const brPct = getPct(corners.bottomRight);
+  const blPct = getPct(corners.bottomLeft);
 
   return (
     <div className="glass-card" style={{ maxWidth: '850px', margin: '0 auto', textAlign: 'center' }}>
@@ -137,7 +147,7 @@ export const CornerCropModal: React.FC<CornerCropModalProps> = ({
             <RotateCcw size={14} /> Auto Inset
           </button>
           <button onClick={handleFullImage} className="btn btn-secondary" style={{ padding: '0.4rem 0.75rem', fontSize: '0.8rem' }}>
-            Full Frame
+            <Maximize size={14} /> Full Frame
           </button>
         </div>
       </div>
@@ -153,7 +163,8 @@ export const CornerCropModal: React.FC<CornerCropModalProps> = ({
           background: '#04070d',
           borderRadius: 'var(--radius-md)',
           overflow: 'hidden',
-          border: '1px solid var(--border-bright)'
+          border: '1px solid var(--border-bright)',
+          touchAction: 'none'
         }}
       >
         <img
@@ -165,12 +176,15 @@ export const CornerCropModal: React.FC<CornerCropModalProps> = ({
             maxWidth: '100%',
             maxHeight: '480px',
             display: 'block',
-            userSelect: 'none'
+            userSelect: 'none',
+            WebkitUserSelect: 'none'
           }}
         />
 
         {imageLoaded && (
           <svg
+            viewBox="0 0 1000 1000"
+            preserveAspectRatio="none"
             style={{
               position: 'absolute',
               inset: 0,
@@ -179,17 +193,20 @@ export const CornerCropModal: React.FC<CornerCropModalProps> = ({
               pointerEvents: 'none'
             }}
           >
-            {/* Darkened mask outside crop area */}
-            <polygon
-              points={`0,0 100,0 100,100 0,100`}
-              fill="rgba(0, 0, 0, 0.45)"
+            {/* Darkened mask outside crop polygon */}
+            <path
+              d={`M 0,0 L 1000,0 L 1000,1000 L 0,1000 Z M ${tlSvg.x},${tlSvg.y} L ${trSvg.x},${trSvg.y} L ${brSvg.x},${brSvg.y} L ${blSvg.x},${blSvg.y} Z`}
+              fillRule="evenodd"
+              fill="rgba(0, 0, 0, 0.55)"
             />
-            {/* Clear crop polygon */}
+
+            {/* Bright green crop polygon outline */}
             <polygon
-              points={`${tl.x}%,${tl.y}% ${tr.x}%,${tr.y}% ${br.x}%,${br.y}% ${bl.x}%,${bl.y}%`}
-              fill="rgba(16, 185, 129, 0.15)"
+              points={`${tlSvg.x},${tlSvg.y} ${trSvg.x},${trSvg.y} ${brSvg.x},${brSvg.y} ${blSvg.x},${blSvg.y}`}
+              fill="rgba(16, 185, 129, 0.12)"
               stroke="#10b981"
-              strokeWidth="2.5"
+              strokeWidth="4"
+              strokeDasharray="8 4"
             />
           </svg>
         )}
@@ -197,36 +214,45 @@ export const CornerCropModal: React.FC<CornerCropModalProps> = ({
         {/* 4 Interactive Corner Handles */}
         {imageLoaded &&
           [
-            { key: 'topLeft', pt: tl, label: 'TL' },
-            { key: 'topRight', pt: tr, label: 'TR' },
-            { key: 'bottomRight', pt: br, label: 'BR' },
-            { key: 'bottomLeft', pt: bl, label: 'BL' }
+            { key: 'topLeft', pt: tlPct, label: 'TL' },
+            { key: 'topRight', pt: trPct, label: 'TR' },
+            { key: 'bottomRight', pt: brPct, label: 'BR' },
+            { key: 'bottomLeft', pt: blPct, label: 'BL' }
           ].map(({ key, pt, label }) => (
             <div
               key={key}
-              onMouseDown={() => setActiveCorner(key as CornerKey)}
-              onTouchStart={() => setActiveCorner(key as CornerKey)}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setActiveCorner(key as CornerKey);
+              }}
+              onTouchStart={(e) => {
+                e.preventDefault();
+                setActiveCorner(key as CornerKey);
+              }}
               style={{
                 position: 'absolute',
                 left: `${pt.x}%`,
                 top: `${pt.y}%`,
                 transform: 'translate(-50%, -50%)',
-                width: '26px',
-                height: '26px',
+                width: '32px',
+                height: '32px',
                 borderRadius: '50%',
                 background: '#10b981',
                 border: '3px solid #ffffff',
-                boxShadow: '0 0 10px rgba(0, 0, 0, 0.5), 0 0 15px rgba(16, 185, 129, 0.8)',
+                boxShadow: '0 0 12px rgba(0, 0, 0, 0.6), 0 0 20px rgba(16, 185, 129, 0.9)',
                 cursor: 'grab',
-                zIndex: 10,
+                zIndex: 20,
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 color: 'white',
-                fontSize: '0.65rem',
-                fontWeight: 800
+                fontSize: '0.7rem',
+                fontWeight: 800,
+                userSelect: 'none'
               }}
-            />
+            >
+              {label}
+            </div>
           ))}
       </div>
 

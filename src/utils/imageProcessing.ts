@@ -4,8 +4,8 @@ import { QuadPoints, Point, FilterMode } from '../types';
  * Provides initial corner estimates inset from image dimensions
  */
 export function getDefaultCorners(width: number, height: number): QuadPoints {
-  const insetX = width * 0.04;
-  const insetY = height * 0.04;
+  const insetX = width * 0.05;
+  const insetY = height * 0.05;
   return {
     topLeft: { x: insetX, y: insetY },
     topRight: { x: width - insetX, y: insetY },
@@ -30,7 +30,52 @@ export function calculateTargetSize(corners: QuadPoints): { width: number; heigh
 }
 
 /**
- * Warps source quadrilateral image section into clean rectangular destination canvas
+ * Bilinear point interpolation on 4-point quadrilateral
+ */
+function getQuadPoint(corners: QuadPoints, u: number, v: number): Point {
+  const { topLeft: tl, topRight: tr, bottomRight: br, bottomLeft: bl } = corners;
+  const x = (1 - u) * (1 - v) * tl.x + u * (1 - v) * tr.x + u * v * br.x + (1 - u) * v * bl.x;
+  const y = (1 - u) * (1 - v) * tl.y + u * (1 - v) * tr.y + u * v * br.y + (1 - u) * v * bl.y;
+  return { x, y };
+}
+
+/**
+ * Draws a single source triangle (s0, s1, s2) onto destination canvas triangle (d0, d1, d2)
+ */
+function drawSubTriangle(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement | HTMLCanvasElement,
+  s0: Point, s1: Point, s2: Point,
+  d0: Point, d1: Point, d2: Point
+) {
+  const det = s0.x * (s1.y - s2.y) + s1.x * (s2.y - s0.y) + s2.x * (s0.y - s1.y);
+  if (Math.abs(det) < 1e-6) return;
+
+  // Exact 2D Affine Transformation Matrix mapping source (s) -> destination (d)
+  const a = (d0.x * (s1.y - s2.y) + d1.x * (s2.y - s0.y) + d2.x * (s0.y - s1.y)) / det;
+  const c = (d0.x * (s2.x - s1.x) + d1.x * (s0.x - s2.x) + d2.x * (s1.x - s0.x)) / det;
+  const e = (d0.x * (s1.x * s2.y - s2.x * s1.y) + d1.x * (s2.x * s0.y - s0.x * s2.y) + d2.x * (s0.x * s1.y - s1.x * s0.y)) / det;
+
+  const b = (d0.y * (s1.y - s2.y) + d1.y * (s2.y - s0.y) + d2.y * (s0.y - s1.y)) / det;
+  const d = (d0.y * (s2.x - s1.x) + d1.y * (s0.x - s2.x) + d2.y * (s1.x - s0.x)) / det;
+  const f = (d0.y * (s1.x * s2.y - s2.x * s1.y) + d1.y * (s2.x * s0.y - s0.x * s2.y) + d2.y * (s0.x * s1.y - s1.x * s0.y)) / det;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(d0.x, d0.y);
+  ctx.lineTo(d1.x, d1.y);
+  ctx.lineTo(d2.x, d2.y);
+  ctx.closePath();
+  ctx.clip();
+
+  // Apply matrix to canvas context
+  ctx.transform(a, b, c, d, e, f);
+  ctx.drawImage(img, 0, 0);
+  ctx.restore();
+}
+
+/**
+ * High-precision bilinear mesh perspective warp
  */
 export function perspectiveWarp(
   img: HTMLImageElement | HTMLCanvasElement,
@@ -44,60 +89,36 @@ export function perspectiveWarp(
   const ctx = canvas.getContext('2d');
   if (!ctx) return canvas;
 
-  // Split quad into two affine triangles for hardware-accelerated canvas warp
-  const { topLeft, topRight, bottomRight, bottomLeft } = corners;
+  const GRID_SIZE = 16; // 16x16 grid mesh for smooth perspective distortion mapping
 
-  // Triangle 1: (TL, TR, BL) -> (0,0, targetWidth,0, 0,targetHeight)
-  drawWarpedTriangle(
-    ctx, img,
-    topLeft, topRight, bottomLeft,
-    { x: 0, y: 0 }, { x: targetWidth, y: 0 }, { x: 0, y: targetHeight }
-  );
+  for (let gy = 0; gy < GRID_SIZE; gy++) {
+    for (let gx = 0; gx < GRID_SIZE; gx++) {
+      const u0 = gx / GRID_SIZE;
+      const v0 = gy / GRID_SIZE;
+      const u1 = (gx + 1) / GRID_SIZE;
+      const v1 = (gy + 1) / GRID_SIZE;
 
-  // Triangle 2: (TR, BR, BL) -> (targetWidth,0, targetWidth,targetHeight, 0,targetHeight)
-  drawWarpedTriangle(
-    ctx, img,
-    topRight, bottomRight, bottomLeft,
-    { x: targetWidth, y: 0 }, { x: targetWidth, y: targetHeight }, { x: 0, y: targetHeight }
-  );
+      // Source quadrilateral sub-cell coordinates
+      const s00 = getQuadPoint(corners, u0, v0);
+      const s10 = getQuadPoint(corners, u1, v0);
+      const s01 = getQuadPoint(corners, u0, v1);
+      const s11 = getQuadPoint(corners, u1, v1);
 
-  return canvas;
-}
+      // Destination rectangular sub-cell coordinates
+      const d00 = { x: u0 * targetWidth, y: v0 * targetHeight };
+      const d10 = { x: u1 * targetWidth, y: v0 * targetHeight };
+      const d01 = { x: u0 * targetWidth, y: v1 * targetHeight };
+      const d11 = { x: u1 * targetWidth, y: v1 * targetHeight };
 
-/**
- * Affine transformation helper for half-quad triangle warping
- */
-function drawWarpedTriangle(
-  ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement | HTMLCanvasElement,
-  s0: Point, s1: Point, s2: Point,
-  d0: Point, d1: Point, d2: Point
-) {
-  ctx.save();
-  ctx.beginPath();
-  ctx.moveTo(d0.x, d0.y);
-  ctx.lineTo(d1.x, d1.y);
-  ctx.lineTo(d2.x, d2.y);
-  ctx.closePath();
-  ctx.clip();
+      // Triangle 1 (top-left, top-right, bottom-left)
+      drawSubTriangle(ctx, img, s00, s10, s01, d00, d10, d01);
 
-  // Affine matrix calculation from destination to source
-  const denom = (d0.x * (d1.y - d2.y) + d1.x * (d2.y - d0.y) + d2.x * (d0.y - d1.y));
-  if (Math.abs(denom) < 1e-5) {
-    ctx.restore();
-    return;
+      // Triangle 2 (top-right, bottom-right, bottom-left)
+      drawSubTriangle(ctx, img, s10, s11, s01, d10, d11, d01);
+    }
   }
 
-  const a = (s0.x * (d1.y - d2.y) + s1.x * (d2.y - d0.y) + s2.x * (d0.y - d1.y)) / denom;
-  const b = (s0.y * (d1.y - d2.y) + s1.y * (d2.y - d0.y) + s2.y * (d0.y - d1.y)) / denom;
-  const c = (s0.x * (d2.x - d1.x) + s1.x * (d0.x - d2.x) + s2.x * (d1.x - d0.x)) / denom;
-  const d = (s0.y * (d2.x - d1.x) + s1.y * (d0.x - d2.x) + s2.y * (d1.x - d0.x)) / denom;
-  const e = (s0.x * (d1.x * d2.y - d2.x * d1.y) + s1.x * (d2.x * d0.y - d0.x * d2.y) + s2.x * (d0.x * d1.y - d1.x * d0.y)) / denom;
-  const f = (s0.y * (d1.x * d2.y - d2.x * d1.y) + s1.y * (d2.x * d0.y - d0.x * d2.y) + s2.y * (d0.x * d1.y - d1.x * d0.y)) / denom;
-
-  ctx.transform(a, b, c, d, e, f);
-  ctx.drawImage(img, 0, 0);
-  ctx.restore();
+  return canvas;
 }
 
 /**
@@ -159,12 +180,10 @@ export function applyImageFilters(
       // Auto-enhance background whitening and text sharpening
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       if (lum > 180) {
-        // Brighten light background to pure white
         data[i] = Math.min(255, r * 1.15 + 15);
         data[i + 1] = Math.min(255, g * 1.15 + 15);
         data[i + 2] = Math.min(255, b * 1.15 + 15);
       } else {
-        // Darken text for high legibility
         data[i] = Math.max(0, r * 0.85);
         data[i + 1] = Math.max(0, g * 0.85);
         data[i + 2] = Math.max(0, b * 0.85);
